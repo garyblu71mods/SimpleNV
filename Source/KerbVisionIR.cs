@@ -21,11 +21,15 @@ namespace KerbVisionIR
 
         // PostProcessing components
         private PostProcessLayer layer;
+        // Tracks only components added by this controller, never TUFX's layer.
+        private readonly HashSet<PostProcessLayer> ownedLayers = new HashSet<PostProcessLayer>();
         private PostProcessVolume volume;
         private PostProcessVolume tintVolume;
         private PostProcessProfile profile;
         private PostProcessProfile tintProfile;
         private Camera targetCamera;
+        private const float LayerRetryIntervalSeconds = 1f;
+        private float nextLayerRetryTime;
         private bool postProcessingAvailable = false;
         private PostProcessResources runtimeResources;
 
@@ -48,7 +52,6 @@ namespace KerbVisionIR
         private float brightnessMultiplier = 1.8f;
         private const float MinBrightnessMultiplier = 1.0f;
         private const float MaxBrightnessMultiplier = 20.0f;
-        private const float FallbackTintStrength = 0.85f;
         private bool vignetteEnabled = true;
         private bool grainEnabled = false;
         private bool scanlinesEnabled = true;
@@ -72,16 +75,11 @@ namespace KerbVisionIR
         private float transitionTimer = 0f;
         private float transitionBlend = 1f;
         private float transitionOverlayAlpha = 0f;
-        private float transitionNoiseBoost = 0f;
         private const float NvOnBlackoutDuration = 0.10f;
         private const float NvOnFadeDuration = 0.30f;
         private const float NvOffFadeDuration = 0.18f;
         private const float NvOffBlackoutDuration = 0.08f;
         private Texture2D fallbackWhiteTexture;
-        private Texture2D fallbackGrainTexture;
-        private Texture2D fallbackVignetteTexture;
-        private Texture2D fallbackScanlineTexture;
-        private int fallbackGrainFrame;
         private Material cameraTintMaterial;
         private Material cameraScanlineMaterial;
         private int cameraOverlayRenderedFrame = -1;
@@ -135,9 +133,6 @@ namespace KerbVisionIR
             fallbackWhiteTexture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
             fallbackWhiteTexture.SetPixel(0, 0, Color.white);
             fallbackWhiteTexture.Apply();
-            CreateFallbackGrainTexture();
-            CreateFallbackVignetteTexture();
-            CreateFallbackScanlineTexture();
             InitializeCameraOverlayMaterials();
             
             Debug.Log("[KerbVisionIR] Controller created");
@@ -185,7 +180,6 @@ namespace KerbVisionIR
                 transitionActive = false;
                 transitionBlend = 0f;
                 transitionOverlayAlpha = 0f;
-                transitionNoiseBoost = 0f;
                 if (isEffectActive)
                 {
                     isEffectActive = false;
@@ -216,10 +210,7 @@ namespace KerbVisionIR
                 UpdateTransition(Time.unscaledDeltaTime);
             }
 
-            if (postProcessingAvailable)
-            {
-                EnsureActiveCameraLayer();
-            }
+            EnsureActiveCameraLayer();
 
             // Hotkey detection: user-configurable
             bool boundKeyPressed = !capturingKey && boundToggleKey != KeyCode.None && Input.GetKey(boundToggleKey);
@@ -263,57 +254,19 @@ namespace KerbVisionIR
                     EnforceActiveEffectState();
                 }
 
-                if (grainEnabled && Time.frameCount - fallbackGrainFrame > 3)
-                {
-                    CreateFallbackGrainTexture();
-                }
-
                 ApplyBrightnessBoost();
             }
         }
 
         void OnGUI()
         {
-            DrawTransitionOverlay();
-
-            if (isEffectActive && !postProcessingAvailable)
-            {
-                DrawFallbackEffectOverlay();
-            }
+            if (postProcessingAvailable)
+                DrawTransitionOverlay();
 
             if (showWindow)
             {
                 guiWindowRect = GUILayout.Window(10101, guiWindowRect, GuiWindow, "KerbVisionIR");
             }
-        }
-
-        void DrawColorUnderlay()
-        {
-            if (fallbackWhiteTexture == null || !isEffectActive)
-                return;
-
-            int prevDepth = GUI.depth;
-            Color prevColor = GUI.color;
-
-            GUI.depth = 9999;
-
-            float effectBlend = GetEffectBlend();
-
-            if (grainEnabled && fallbackGrainTexture != null)
-            {
-                float effectiveGrain = Mathf.Clamp(grainIntensity, MinGrainIntensity, MaxGrainIntensity);
-                float grainAlpha = Mathf.Clamp01(effectiveGrain * (0.9f + transitionNoiseBoost * 0.35f) * effectBlend);
-                if (grainAlpha > 0.001f)
-                {
-                    GUI.color = new Color(1f, 1f, 1f, grainAlpha);
-                    float u = Screen.width / 96f;
-                    float v = Screen.height / 96f;
-                    GUI.DrawTextureWithTexCoords(new Rect(0f, 0f, Screen.width, Screen.height), fallbackGrainTexture, new Rect(0f, 0f, u, v), true);
-                }
-            }
-
-            GUI.color = prevColor;
-            GUI.depth = prevDepth;
         }
 
         void GuiWindow(int id)
@@ -476,6 +429,14 @@ namespace KerbVisionIR
 
             Camera.onPostRender -= OnCameraPostRender;
 
+            // Destroy only the layers created by SimpleNV. Never touch TUFX.
+            foreach (PostProcessLayer ownedLayer in ownedLayers)
+            {
+                DisableAndDestroyLayer(ownedLayer);
+            }
+            ownedLayers.Clear();
+            layer = null;
+
             // Destroy PostProcessing objects
             if (volume != null)
                 Destroy(volume.gameObject);
@@ -495,15 +456,6 @@ namespace KerbVisionIR
             if (fallbackWhiteTexture != null)
                 Destroy(fallbackWhiteTexture);
 
-            if (fallbackGrainTexture != null)
-                Destroy(fallbackGrainTexture);
-
-            if (fallbackVignetteTexture != null)
-                Destroy(fallbackVignetteTexture);
-
-            if (fallbackScanlineTexture != null)
-                Destroy(fallbackScanlineTexture);
-
             if (cameraTintMaterial != null)
                 Destroy(cameraTintMaterial);
 
@@ -519,7 +471,9 @@ namespace KerbVisionIR
             // Restore original lighting
             RestoreLighting();
 
-            Instance = null;
+            if (Instance == this)
+                Instance = null;
+
             Debug.Log("[KerbVisionIR] Cleanup complete");
         }
 
@@ -530,16 +484,6 @@ namespace KerbVisionIR
         void InitializePostProcessing()
         {
             // Get main camera
-            Camera mainCamera = GetActiveCamera();
-            if (mainCamera == null)
-            {
-                Debug.LogError("[KerbVisionIR] No active flight camera found!");
-                return;
-            }
-
-            targetCamera = mainCamera;
-            Debug.Log($"[KerbVisionIR] Found camera: {mainCamera.name}");
-
             // Load TUFX shader resources FIRST
             bool resourcesLoaded = LoadShaderResources();
 
@@ -565,25 +509,6 @@ namespace KerbVisionIR
                 return;
             }
 
-            // Get or create PostProcessLayer
-            layer = mainCamera.GetComponent<PostProcessLayer>();
-            if (layer == null)
-            {
-                layer = mainCamera.gameObject.AddComponent<PostProcessLayer>();
-                layer.Init(runtimeResources);
-                layer.antialiasingMode = PostProcessLayer.Antialiasing.None;
-                layer.stopNaNPropagation = true;
-                Debug.Log("[KerbVisionIR] Created PostProcessLayer");
-            }
-            else
-            {
-                layer.Init(runtimeResources);
-                Debug.Log("[KerbVisionIR] Using existing PostProcessLayer");
-            }
-
-            layer.enabled = true;
-            layer.volumeLayer = 1 << EffectLayer;
-
             // Create global PostProcessVolume
             GameObject volumeGO = new GameObject("KerbVisionIR_PostProcessVolume");
             volumeGO.layer = EffectLayer;
@@ -601,8 +526,8 @@ namespace KerbVisionIR
             tintVolume.weight = 0f;
             tintVolume.profile = tintProfile;
  
-            postProcessingAvailable = true;
-            Debug.Log("[KerbVisionIR] PostProcessing setup complete");
+            EnsureActiveCameraLayer();
+            Debug.Log("[KerbVisionIR] Post-processing resources and volumes initialized");
         }
 
         bool LoadShaderResources()
@@ -826,7 +751,6 @@ namespace KerbVisionIR
             transitionTimer = 0f;
             transitionBlend = 0f;
             transitionOverlayAlpha = 1f;
-            transitionNoiseBoost = 0.8f;
         }
 
         void BeginDisableTransition()
@@ -836,7 +760,6 @@ namespace KerbVisionIR
             transitionTimer = 0f;
             transitionBlend = 1f;
             transitionOverlayAlpha = 0f;
-            transitionNoiseBoost = 0.25f;
         }
 
         void UpdateTransition(float dt)
@@ -849,21 +772,18 @@ namespace KerbVisionIR
                 {
                     transitionBlend = 0f;
                     transitionOverlayAlpha = 1f;
-                    transitionNoiseBoost = 1f;
                     return;
                 }
 
                 float fadeT = Mathf.Clamp01((transitionTimer - NvOnBlackoutDuration) / NvOnFadeDuration);
                 transitionBlend = fadeT;
                 transitionOverlayAlpha = 1f - fadeT;
-                transitionNoiseBoost = 1f - fadeT;
 
                 if (fadeT >= 1f)
                 {
                     transitionActive = false;
                     transitionBlend = 1f;
                     transitionOverlayAlpha = 0f;
-                    transitionNoiseBoost = 0f;
                 }
             }
             else
@@ -871,14 +791,12 @@ namespace KerbVisionIR
                 float fadeT = Mathf.Clamp01(transitionTimer / NvOffFadeDuration);
                 transitionBlend = 1f - fadeT;
                 transitionOverlayAlpha = fadeT * 0.45f;
-                transitionNoiseBoost = 0.25f * transitionBlend;
 
                 if (transitionTimer >= NvOffFadeDuration + NvOffBlackoutDuration)
                 {
                     transitionActive = false;
                     transitionBlend = 0f;
                     transitionOverlayAlpha = 0f;
-                    transitionNoiseBoost = 0f;
                     isEffectActive = false;
                     DisableEffect();
                 }
@@ -896,6 +814,8 @@ namespace KerbVisionIR
         void EnableEffect()
         {
             StoreLighting();
+
+            EnsureActiveCameraLayer();
 
             if (!postProcessingAvailable)
             {
@@ -999,6 +919,7 @@ namespace KerbVisionIR
 
         void DisableEffect()
         {
+            SetOwnedLayerEnabled(false);
             if (postProcessingAvailable && vignette != null && colorGrading != null)
             {
                 vignette.intensity.Override(0f);
@@ -1201,66 +1122,6 @@ namespace KerbVisionIR
             audioSource.PlayOneShot(nvOnClip);
         }
 
-        void CreateFallbackGrainTexture()
-        {
-            if (fallbackGrainTexture == null)
-            {
-                fallbackGrainTexture = new Texture2D(128, 128, TextureFormat.RGBA32, false);
-                fallbackGrainTexture.wrapMode = TextureWrapMode.Repeat;
-                fallbackGrainTexture.filterMode = FilterMode.Bilinear;
-            }
-
-            int width = fallbackGrainTexture.width;
-            int height = fallbackGrainTexture.height;
-            var pixels = new Color32[width * height];
-            for (int i = 0; i < pixels.Length; i++)
-            {
-                byte v = (byte)UnityEngine.Random.Range(88, 168);
-                pixels[i] = new Color32(v, v, v, 255);
-            }
-
-            fallbackGrainTexture.SetPixels32(pixels);
-            fallbackGrainTexture.Apply(false, false);
-            fallbackGrainFrame = Time.frameCount;
-        }
-
-        void CreateFallbackVignetteTexture()
-        {
-            const int size = 256;
-            fallbackVignetteTexture = new Texture2D(size, size, TextureFormat.RGBA32, false);
-            fallbackVignetteTexture.wrapMode = TextureWrapMode.Clamp;
-            fallbackVignetteTexture.filterMode = FilterMode.Bilinear;
-
-            var pixels = new Color32[size * size];
-            Vector2 center = new Vector2((size - 1) * 0.5f, (size - 1) * 0.5f);
-            float maxDist = center.magnitude;
-
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
-                {
-                    float dist = Vector2.Distance(new Vector2(x, y), center) / maxDist;
-                    float edge = Mathf.Clamp01((dist - 0.45f) / 0.55f);
-                    float alpha = Mathf.Pow(edge, 1.75f);
-                    byte a = (byte)(alpha * 255f);
-                    pixels[y * size + x] = new Color32(0, 0, 0, a);
-                }
-            }
-
-            fallbackVignetteTexture.SetPixels32(pixels);
-            fallbackVignetteTexture.Apply(false, false);
-        }
-
-        void CreateFallbackScanlineTexture()
-        {
-            fallbackScanlineTexture = new Texture2D(1, 2, TextureFormat.RGBA32, false);
-            fallbackScanlineTexture.wrapMode = TextureWrapMode.Repeat;
-            fallbackScanlineTexture.filterMode = FilterMode.Point;
-            fallbackScanlineTexture.SetPixel(0, 0, new Color(0f, 0f, 0f, 0.85f));
-            fallbackScanlineTexture.SetPixel(0, 1, new Color(0f, 0f, 0f, 0.15f));
-            fallbackScanlineTexture.Apply(false, false);
-        }
-
         void InitializeCameraOverlayMaterials()
         {
             if (cameraTintMaterial == null)
@@ -1333,59 +1194,6 @@ namespace KerbVisionIR
             }
         }
 
-        void DrawFallbackEffectOverlay()
-        {
-            if (fallbackWhiteTexture == null)
-                return;
-
-            float effectBlend = GetEffectBlend();
-
-            float monoAlpha = Mathf.Lerp(0.14f, 0.28f, Mathf.InverseLerp(MinBrightnessMultiplier, MaxBrightnessMultiplier, brightnessMultiplier)) * effectBlend;
-            GUI.color = new Color(1f, 1f, 1f, monoAlpha);
-            GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), fallbackWhiteTexture, ScaleMode.StretchToFill, true);
-
-            if (currentMode != VisionMode.Monochrome)
-            {
-                Color tint = GetModeColor(currentMode);
-                float tintAlpha = Mathf.Lerp(0.05f, 0.14f, Mathf.InverseLerp(MinBrightnessMultiplier, MaxBrightnessMultiplier, brightnessMultiplier)) * effectBlend;
-                GUI.color = new Color(tint.r, tint.g, tint.b, tintAlpha);
-                GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), fallbackWhiteTexture, ScaleMode.StretchToFill, true);
-            }
-
-            if (grainEnabled && fallbackGrainTexture != null)
-            {
-                float effectiveGrain = Mathf.Clamp(grainIntensity, MinGrainIntensity, MaxGrainIntensity);
-                GUI.color = new Color(1f, 1f, 1f, Mathf.Clamp01(effectiveGrain * (0.9f * effectBlend + transitionNoiseBoost * 0.35f)));
-                float u = Screen.width / 96f;
-                float v = Screen.height / 96f;
-                GUI.DrawTextureWithTexCoords(new Rect(0f, 0f, Screen.width, Screen.height), fallbackGrainTexture, new Rect(0f, 0f, u, v), true);
-            }
-
-            if (scanlinesEnabled && fallbackScanlineTexture != null)
-            {
-                float lineAlpha = Mathf.Clamp01(scanlineIntensity * effectBlend);
-                if (lineAlpha > 0.001f)
-                {
-                    GUI.color = new Color(1f, 1f, 1f, lineAlpha);
-                    float vRepeat = Screen.height / 2f;
-                    GUI.DrawTextureWithTexCoords(new Rect(0f, 0f, Screen.width, Screen.height), fallbackScanlineTexture, new Rect(0f, 0f, 1f, vRepeat), true);
-                }
-            }
-
-            if (vignetteEnabled)
-            {
-                float effectiveVignette = Mathf.Clamp01(vignetteIntensity * effectBlend);
-                float vignetteAlpha = Mathf.Clamp01(effectiveVignette * 1.35f);
-                if (fallbackVignetteTexture != null && vignetteAlpha > 0.001f)
-                {
-                    GUI.color = new Color(1f, 1f, 1f, vignetteAlpha);
-                    GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), fallbackVignetteTexture, ScaleMode.StretchToFill, true);
-                }
-            }
-
-            GUI.color = Color.white;
-        }
-
         void DrawTransitionOverlay()
         {
             if (!transitionActive || transitionOverlayAlpha <= 0.001f || fallbackWhiteTexture == null)
@@ -1454,39 +1262,95 @@ namespace KerbVisionIR
             return Camera.main;
         }
 
+        PostProcessLayer CreateOwnedCameraLayer(Camera camera)
+        {
+            if (camera == null || runtimeResources == null)
+                return null;
+
+            // The TUFX layer lives in another assembly; GetComponent<T> will
+            // not return it. Do not reinitialize a layer of our own type unless
+            // this controller created it.
+            PostProcessLayer existing = camera.GetComponent<PostProcessLayer>();
+            if (existing != null)
+            {
+                if (ownedLayers.Contains(existing))
+                    return existing;
+                return null;
+            }
+
+            PostProcessLayer created = camera.gameObject.AddComponent<PostProcessLayer>();
+            if (created == null)
+                return null;
+
+            created.Init(runtimeResources);
+            created.antialiasingMode = PostProcessLayer.Antialiasing.None;
+            created.stopNaNPropagation = true;
+            created.volumeLayer = 1 << EffectLayer;
+            created.enabled = false;
+            ownedLayers.Add(created);
+            Debug.Log($"[KerbVisionIR] Created owned PostProcessLayer on {camera.name}");
+            return created;
+        }
+
+        void SetOwnedLayerEnabled(bool enabled)
+        {
+            // Never enable orphaned layers or alter any component owned by TUFX.
+            foreach (PostProcessLayer ownedLayer in ownedLayers)
+            {
+                if (ownedLayer != null)
+                    ownedLayer.enabled = enabled && ownedLayer == layer;
+            }
+        }
+
+        static void DisableAndDestroyLayer(PostProcessLayer ownedLayer)
+        {
+            if (ownedLayer == null)
+                return;
+
+            // OnDisable detaches the command buffers before Unity processes Destroy.
+            ownedLayer.enabled = false;
+            Destroy(ownedLayer);
+        }
+
         void EnsureActiveCameraLayer()
         {
-            if (!postProcessingAvailable)
+            if (runtimeResources == null || volume == null || tintVolume == null)
                 return;
 
             Camera activeCamera = GetActiveCamera();
-            if (activeCamera == null)
-                return;
-
-            if (targetCamera == activeCamera && layer != null)
+            if (!ReferenceEquals(targetCamera, activeCamera)
+                || (postProcessingAvailable && layer == null))
             {
-                layer.enabled = true;
-                layer.volumeLayer = 1 << EffectLayer;
-                return;
+                ownedLayers.Remove(layer);
+                DisableAndDestroyLayer(layer);
+                targetCamera = activeCamera;
+                layer = null;
+                postProcessingAvailable = false;
+                nextLayerRetryTime = 0f;
             }
 
-            targetCamera = activeCamera;
-            layer = activeCamera.GetComponent<PostProcessLayer>();
-            if (layer == null)
+            if (activeCamera != null && layer == null && Time.unscaledTime >= nextLayerRetryTime)
             {
-                layer = activeCamera.gameObject.AddComponent<PostProcessLayer>();
-                layer.Init(runtimeResources);
-                layer.antialiasingMode = PostProcessLayer.Antialiasing.None;
-                layer.stopNaNPropagation = true;
-                Debug.Log($"[KerbVisionIR] Added PostProcessLayer to active camera: {activeCamera.name}");
-            }
-            else
-            {
-                layer.Init(runtimeResources);
+                bool retrying = nextLayerRetryTime > 0f;
+                layer = CreateOwnedCameraLayer(activeCamera);
+                postProcessingAvailable = layer != null;
+
+                if (postProcessingAvailable)
+                {
+                    if (retrying)
+                        Debug.Log($"[KerbVisionIR] Recovered post-processing on {activeCamera.name}");
+                    nextLayerRetryTime = 0f;
+                }
+                else
+                {
+                    if (!retrying)
+                        Debug.LogWarning($"[KerbVisionIR] Layer unavailable on {activeCamera.name}; using lighting-only fallback and retrying.");
+
+                    nextLayerRetryTime = Time.unscaledTime + LayerRetryIntervalSeconds;
+                }
             }
 
-            layer.enabled = true;
-            layer.volumeLayer = 1 << EffectLayer;
+            SetOwnedLayerEnabled(isEffectActive && !MapView.MapIsEnabled);
         }
 
         #endregion
